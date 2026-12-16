@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Orchard fox</title>
+<meta name="claude:search" content="A small arcade catching game. The player moves a fox with a basket left and right to catch falling apples, build a streak for bonus points and dodge spiky chestnut burrs. Illustrated autumn orchard with teal hills and an orange fox. Also known as a fruit catcher or apple catching game.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Chango&family=Nunito:wght@700;800&display=swap">
+<style>
+:root{color-scheme:light;--ink:#0d3b41;--cream:#fff6df;--red:#d92f2f}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%}
+body{margin:0;background:#12555a;color:var(--ink);font:700 17px/1.5 Nunito,system-ui,sans-serif;overflow:hidden;user-select:none;-webkit-user-select:none}
+canvas{position:fixed;inset:60px 0 0;width:100%;height:calc(100% - 60px);touch-action:none;display:block}
+header{position:fixed;inset:0 0 auto;height:60px;padding:0 16px;display:flex;align-items:center;gap:14px;background:var(--cream)}
+#score{font:400 40px/1 Chango,system-ui,sans-serif;min-width:1.4em}
+#hearts{display:flex;gap:4px}
+#hearts svg{width:26px;height:26px;fill:var(--red)}
+#hearts .off{fill:#0d3b4138}
+#best{margin-left:auto}
+button{font:800 17px/1 Nunito,system-ui,sans-serif;color:var(--ink);background:var(--cream);border:0;border-radius:12px;min-height:44px;padding:0 14px;cursor:pointer;pointer-events:auto}
+button:hover{background:#fff}
+button:focus-visible{outline:3px solid var(--ink);outline-offset:3px}
+#panel{position:fixed;inset:0;display:grid;place-items:start center;padding:15vh 16px 0;pointer-events:none}
+#panel[hidden]{display:none}
+#card{background:var(--cream);border-radius:22px;padding:26px 28px;width:min(100%,400px);text-align:center;box-shadow:0 8px 0 #0d3b4155;pointer-events:auto}
+h1{font:400 clamp(32px,9vw,42px)/1.05 Chango,system-ui,sans-serif;margin:0 0 10px}
+p{margin:0 0 18px}
+header button{background:#f3dfae}
+#go{background:var(--red);color:#fff;min-height:54px;width:100%;font-size:20px}
+#go:hover{background:#b92222}
+@media(max-width:520px){header{gap:8px;padding:0 10px}#score{font-size:32px}#hearts svg{width:20px;height:20px}header button{padding:0 10px;font-size:15px}#best{font-size:15px}}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="Orchard game scene"></canvas>
+<header>
+  <div id="score" aria-label="Score">0</div>
+  <div id="hearts" role="img" aria-label="3 hearts left"></div>
+  <div id="best">Best 0</div>
+  <button id="sound" aria-pressed="true">Sound on</button>
+  <button id="pause">Pause</button>
+</header>
+<main id="panel"><div id="card" aria-live="polite">
+  <h1 id="title">Orchard fox</h1>
+  <p id="text">Catch the apples and dodge the spiky burrs. Golden apples are worth five. Move with the arrow keys, your mouse or your finger.</p>
+  <button id="go">Play</button>
+</div></main>
+<script>
+{
+// ---------------------------------------------------------------
+// SETTINGS: change these numbers to change how the game feels.
+// ---------------------------------------------------------------
+const SET = {
+  hearts: 3,          // lives at the start
+  foxSpeed: 620,      // how fast the fox runs
+  fallStart: 190,     // how fast things fall at the beginning
+  fallMax: 520,       // ...and at the hardest
+  gapStart: 0.95,     // seconds between drops at the beginning
+  gapMin: 0.36,       // ...and at the hardest
+  rampSeconds: 90,    // how long until the game reaches full difficulty
+  burrStart: 0.16,    // chance that a drop is a burr at the beginning
+  burrMax: 0.42,      // ...and at the hardest
+  goldChance: 0.07,   // chance of a golden apple
+  streakStep: 10      // catches in a row for each extra point per apple
+};
+
+const $ = id => document.getElementById(id);
+const cv = $('c'), ctx = cv.getContext('2d'), bg = document.createElement('canvas');
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const lerp = (a, b, t) => a + (b - a) * t;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+// Everything that changes while playing lives in one object.
+let G = fresh();
+function fresh() {
+  return {mode:'ready', t:0, score:0, hearts:SET.hearts, streak:0, next:0.4, x:0, dir:1, run:0, hurt:0, items:[], bits:[]};
+}
+let best = 0;
+try { best = +localStorage.getItem('orchard-fox-best') || 0; } catch {}
+
+// ---- Screen size. The world is measured in our own units, not pixels. ----
+let W = 800, H = 640, S = 1, half = 360, ground = 560;
+function resize() {
+  const d = Math.min(devicePixelRatio || 1, 2), w = cv.clientWidth, h = cv.clientHeight;
+  if (!w || !h) return;
+  S = Math.min(h / 640, w / 400); W = w / S; H = h / S;
+  half = Math.min(W / 2 - 52, 360);       // apples only fall this far from the middle
+  ground = H - 78;
+  cv.width = bg.width = w * d; cv.height = bg.height = h * d;
+  S *= d;
+  paintScene();
+  G.x = clamp(G.x, -half, half);
+}
+
+// ---- Input ----
+const keys = {}; let aim = null;
+const LEFT = ['ArrowLeft','a','A'], RIGHT = ['ArrowRight','d','D'];
+addEventListener('keydown', e => {
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (LEFT.includes(e.key)) { keys.l = true; aim = null; e.preventDefault(); }
+  if (RIGHT.includes(e.key)) { keys.r = true; aim = null; e.preventDefault(); }
+  if ((e.key === 'p' || e.key === 'P' || e.key === 'Escape') && !e.repeat) togglePause();
+  if ((e.key === ' ' || e.key === 'Enter') && e.target.tagName !== 'BUTTON' && G.mode !== 'play') { e.preventDefault(); go(); }
+});
+addEventListener('keyup', e => { if (LEFT.includes(e.key)) keys.l = false; if (RIGHT.includes(e.key)) keys.r = false; });
+const point = e => { aim = clamp((e.clientX / innerWidth - .5) * W, -half, half); };
+cv.addEventListener('pointerdown', point);
+cv.addEventListener('pointermove', point);
+addEventListener('blur', () => { keys.l = keys.r = false; if (G.mode === 'play') togglePause(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && G.mode === 'play') togglePause(); });
+
+// ---- Sound: short notes made by the browser, no audio files ----
+let audio = null, soundOn = true;
+function note(freq, len = .12, type = 'triangle', to = freq) {
+  if (!soundOn || !audio) return;
+  const o = audio.createOscillator(), g = audio.createGain(), t = audio.currentTime;
+  o.type = type; o.frequency.setValueAtTime(freq, t); o.frequency.exponentialRampToValueAtTime(to, t + len);
+  g.gain.setValueAtTime(.13, t); g.gain.exponentialRampToValueAtTime(.001, t + len);
+  o.connect(g).connect(audio.destination); o.start(t); o.stop(t + len);
+}
+$('sound').onclick = () => { soundOn = !soundOn; $('sound').textContent = soundOn ? 'Sound on' : 'Sound off'; $('sound').setAttribute('aria-pressed', soundOn); };
+
+// ---- Starting, pausing, ending ----
+function go() {
+  try { audio ??= new (window.AudioContext || window.webkitAudioContext)(); audio.resume()?.catch(() => {}); } catch {}
+  if (G.mode !== 'pause') { const x = G.x; G = fresh(); G.x = x; }
+  G.mode = 'play'; $('panel').hidden = true; $('go').blur(); hud();
+}
+function show(title, text, button) {
+  $('title').textContent = title; $('text').textContent = text; $('go').textContent = button; $('panel').hidden = false;
+}
+function togglePause() {
+  if (G.mode === 'play') { G.mode = 'pause'; show('Paused', 'The apples will wait for you.', 'Keep playing'); }
+  else if (G.mode === 'pause') go();
+}
+$('go').onclick = go;
+$('pause').onclick = e => { e.currentTarget.blur(); togglePause(); };
+function over() {
+  const record = G.score > best;
+  if (record) { best = G.score; try { localStorage.setItem('orchard-fox-best', best); } catch {} }
+  G.mode = 'over'; hud(); note(330, .5, 'triangle', 110);
+  show(record ? 'New best!' : 'Game over', `You scored ${G.score}. ${record ? 'That beats every round so far.' : `Your best is ${best}.`}`, 'Play again');
+}
+function hud() {
+  $('score').textContent = G.score; $('best').textContent = 'Best ' + best;
+  $('hearts').innerHTML = Array.from({length: SET.hearts}, (_, i) => `<svg viewBox="0 0 24 24" class="${i < G.hearts ? '' : 'off'}"><path d="M12 21C5 15 2 12 2 8a5 5 0 0 1 10-2 5 5 0 0 1 10 2c0 4-3 7-10 13z"/></svg>`).join('');
+  $('hearts').setAttribute('aria-label', G.hearts + ' hearts left');
+}
+
+// ---- The rules: called about 60 times a second ----
+function update(dt) {
+  G.t += dt; G.hurt = Math.max(0, G.hurt - dt);
+  const hard = Math.min(1, G.t / SET.rampSeconds);
+
+  // Move the fox
+  const old = G.x, step = SET.foxSpeed * dt;
+  if (keys.l || keys.r) G.x += ((keys.r ? 1 : 0) - (keys.l ? 1 : 0)) * step;
+  else if (aim !== null) G.x += clamp(aim - G.x, -step, step);
+  G.x = clamp(G.x, -half, half);
+  const moved = G.x - old;
+  if (Math.abs(moved) > .3) { G.dir = Math.sign(moved); G.run += Math.abs(moved) * .06; } else G.run = 0;
+
+  // Drop something new
+  G.next -= dt;
+  if (G.next <= 0) {
+    G.next = lerp(SET.gapStart, SET.gapMin, hard) * (.8 + Math.random() * .4);
+    const r = Math.random(), burr = lerp(SET.burrStart, SET.burrMax, hard);
+    G.items.push({
+      kind: r < burr ? 'burr' : r < burr + SET.goldChance ? 'gold' : 'apple',
+      x: (Math.random() * 2 - 1) * half, y: 60, a: Math.random() * 6, spin: Math.random() * 4 - 2,
+      v: lerp(SET.fallStart, SET.fallMax, hard) * (.88 + Math.random() * .24)
+    });
+  }
+
+  // Move what is falling, and check the basket
+  const rim = ground - 104;
+  for (const o of G.items) {
+    const before = o.y;
+    o.y += o.v * dt; o.a += o.spin * dt;
+    const dx = Math.abs(o.x - G.x);
+    if (o.kind === 'burr') {
+      if (dx < 36 && o.y > rim && o.y < ground - 8 && !G.hurt) {
+        o.gone = true; G.hearts--; G.streak = 0; G.hurt = 1.1;
+        burst(o.x, o.y, '#6d4b1f', 'Ouch!'); note(190, .25, 'sawtooth', 70); hud();
+        if (!G.hearts) { over(); break; }
+      }
+    } else if (dx < 50 && before <= rim + 14 && o.y >= rim - 4) {
+      o.gone = true; G.streak++;
+      const pts = (o.kind === 'gold' ? 5 : 1) + Math.floor(G.streak / SET.streakStep);
+      G.score += pts; burst(o.x, rim, o.kind === 'gold' ? '#ffd23f' : '#e23b36', '+' + pts);
+      note(o.kind === 'gold' ? 880 : 440 + Math.min(G.streak, 20) * 18, .13); hud();
+    }
+    if (!o.gone && o.y > ground + 8) {
+      o.gone = true;
+      if (o.kind !== 'burr') { G.streak = 0; burst(o.x, ground, '#f4e3b5'); }
+    }
+  }
+  G.items = G.items.filter(o => !o.gone);
+}
+function burst(x, y, color, text) {
+  if (text) G.bits.push({x, y: y - 24, vx: 0, vy: -60, life: .8, text});
+  if (!calm) for (let i = 0; i < 8; i++) G.bits.push({x, y, vx: Math.random() * 240 - 120, vy: -Math.random() * 200, life: .5, color});
+}
+
+// ---- Drawing helpers ----
+let c = ctx;
+const fill = (color, draw) => { c.fillStyle = color; c.beginPath(); draw(); c.fill(); };
+const oval = (color, x, y, rx, ry = rx, a = 0) => fill(color, () => c.ellipse(x, y, rx, ry, a, 0, 7));
+const shape = (color, d) => { c.fillStyle = color; c.fill(new Path2D(d)); };
+
+function paintScene() {
+  c = bg.getContext('2d'); c.setTransform(S, 0, 0, S, 0, 0);
+  const sky = c.createLinearGradient(0, 0, 0, ground);
+  sky.addColorStop(0, '#5fbdb9'); sky.addColorStop(1, '#e4f0c4');
+  c.fillStyle = sky; c.fillRect(0, 0, W, H);
+  oval('#fff3c4', W * .74, H * .34, 52);
+  const hill = (color, y, amp, wave, off) => fill(color, () => {
+    c.moveTo(0, H); for (let x = 0; x <= W + 10; x += 10) c.lineTo(x, y + Math.sin(x / wave + off) * amp + Math.sin(x / wave * 2.3) * amp * .3); c.lineTo(W + 10, H);
+  });
+  hill('#a5d3b4', H * .6, 30, 150, 1); hill('#6cb3a0', H * .69, 26, 120, 4);
+  for (let x = 20; x < W; x += 62) { const y = H * .72 + Math.sin(x) * 8; c.fillStyle = '#2d7672'; c.fillRect(x - 2, y, 5, 26); oval('#3b8c83', x, y - 6, 20, 23); oval('#56a493', x + 5, y - 12, 11, 12); }
+  hill('#3a8c80', H * .79, 10, 140, 2);
+  const grass = c.createLinearGradient(0, ground - 20, 0, H);
+  grass.addColorStop(0, '#237069'); grass.addColorStop(1, '#12484d');
+  c.fillStyle = grass; c.fillRect(0, ground - 14, W, H);
+  for (let x = 6; x < W; x += 23) shape('#3a8c80', `M${x} ${ground - 13}q3 -12 8 -15q-1 9 0 15z`);
+  for (let x = 30; x < W; x += 97) oval(x % 2 ? '#c8542f' : '#e0913a', x, ground + 30 + (x * 7 % 34), 8, 4, x);
+  // Trunks frame the play area on wide screens, leaves cross the top
+  for (const s of [-1, 1]) {
+    const x = W / 2 + s * Math.max(half + 70, W / 2 - 4);
+    shape('#5a3527', `M${x - 34} ${ground + 12}Q${x - 18} ${ground - 120} ${x - 24} 0H${x + 24}Q${x + 18} ${ground - 120} ${x + 40} ${ground + 12}z`);
+    shape('#7c4a31', `M${x + 6} ${ground + 8}Q${x + 2} ${ground - 120} ${x + 8} 0H${x + 24}Q${x + 18} ${ground - 120} ${x + 40} ${ground + 12}z`);
+  }
+  for (const [color, dy, r, gap] of [['#11504f', 34, 56, 58], ['#1d6b61', 12, 50, 52], ['#2f8a70', -10, 42, 47]])
+    for (let x = -10, i = 0; x < W + 50; x += gap, i++) oval(color, x, dy + Math.sin(i * 2.1) * 13, r, r * .82);
+  for (let x = 34, i = 0; x < W; x += 88, i++) { c.save(); c.translate(x, 52 + Math.sin(i * 3) * 14); c.scale(.62, .62); fruit('apple'); c.restore(); }
+  c = ctx;
+}
+
+function fruit(kind) {
+  if (kind === 'burr') {
+    fill('#4c3315', () => { for (let i = 0; i < 28; i++) { const r = i % 2 ? 14 : 25, a = i / 28 * Math.PI * 2; c.lineTo(Math.cos(a) * r, Math.sin(a) * r); } });
+    oval('#7d5a24', 0, 0, 15); oval('#a57c38', 4, -5, 7);
+    return;
+  }
+  const gold = kind === 'gold', body = 'M0 -13C-9 -21 -24 -14 -22 3C-20 18 -8 24 0 19C8 24 20 18 22 3C24 -14 9 -21 0 -13z';
+  shape(gold ? '#e79a12' : '#a81f2b', body);
+  c.save(); c.clip(new Path2D(body)); oval(gold ? '#ffd23f' : '#e23b36', 5, -4, 21, 21); oval(gold ? '#fff2a8' : '#ff8a73', 11, -8, 5, 7, .5); c.restore();
+  c.strokeStyle = '#4b2c1c'; c.lineWidth = 3.5; c.lineCap = 'round'; c.beginPath(); c.moveTo(0, -12); c.quadraticCurveTo(0, -20, 4, -24); c.stroke();
+  shape('#5aa65a', 'M3 -19Q12 -30 22 -22Q13 -14 3 -19z');
+}
+
+function fox() {
+  const bob = Math.abs(Math.sin(G.run)) * 5, kick = Math.sin(G.run) * 12, dark = '#472a2a';
+  oval('#0b373c88', 0, 2, 44, 8);
+  c.save(); c.scale(G.dir, 1); c.translate(0, -bob);
+  // tail
+  c.save(); c.translate(-18, -24); c.rotate(Math.sin(G.run * .7 + G.t * 3) * .12);
+  shape('#d9601f', 'M0 8C-26 16 -56 2 -50 -34C-40 -18 -18 -26 2 -8z'); shape('#fff6df', 'M-50 -34C-54 -14 -48 0 -38 4C-40 -8 -36 -16 -38 -22Q-46 -24 -50 -34z'); c.restore();
+  // legs
+  c.strokeStyle = dark; c.lineWidth = 10; c.lineCap = 'round';
+  for (const s of [-1, 1]) { c.beginPath(); c.moveTo(s * 9, -16); c.lineTo(s * 9 + s * kick, -2 + bob * .5); c.stroke(); }
+  // body
+  oval('#d9601f', 0, -28, 22, 24); oval('#f07a2c', 4, -30, 18, 21); oval('#fff6df', 7, -25, 11, 16);
+  // head
+  shape('#d9601f', 'M-26 -62L-23 -90L-4 -76z'); shape('#f07a2c', 'M26 -62L27 -90L8 -76z'); shape(dark, 'M-23 -90L-24 -78L-14 -83z M27 -90L27 -78L18 -83z');
+  oval('#f07a2c', 1, -61, 28, 21); shape('#fff6df', 'M-22 -52Q-8 -60 4 -54Q16 -62 28 -54Q24 -40 6 -39Q-14 -40 -22 -52z');
+  oval(dark, 8, -50, 5, 3.6);
+  if (G.hurt) { c.lineWidth = 3; c.strokeStyle = dark; for (const x of [-7, 19]) { c.beginPath(); c.moveTo(x - 4, -67); c.lineTo(x + 4, -60); c.moveTo(x + 4, -67); c.lineTo(x - 4, -60); c.stroke(); } }
+  else for (const x of [-7, 19]) { oval(dark, x, -63, 3.6, 4.6); oval('#fff', x + 1.3, -65, 1.4); }
+  // basket held above the head
+  c.strokeStyle = '#d9601f'; c.lineWidth = 9;
+  for (const s of [-1, 1]) { c.beginPath(); c.moveTo(s * 18, -36); c.quadraticCurveTo(s * 42, -54, s * 34, -84); c.stroke(); }
+  if (G.score) for (const x of [-22, 0, 22]) oval('#e23b36', x, -105, 13);
+  shape('#b87a35', 'M-46 -106H46L36 -78Q0 -70 -36 -78z'); shape('#dba255', 'M4 -106H46L36 -78Q20 -74 4 -73z');
+  c.strokeStyle = '#8a5524'; c.lineWidth = 2; for (const y of [-97, -88]) { c.beginPath(); c.moveTo(-42, y); c.quadraticCurveTo(0, y + 6, 42, y); c.stroke(); }
+  c.strokeStyle = '#8a5524'; c.lineWidth = 7; c.beginPath(); c.moveTo(-46, -106); c.lineTo(46, -106); c.stroke();
+  c.restore();
+}
+
+function draw() {
+  c = ctx; c.setTransform(1, 0, 0, 1, 0, 0); c.drawImage(bg, 0, 0);
+  c.setTransform(S, 0, 0, S, 0, 0); c.translate(W / 2, 0);
+  for (const o of G.items) { oval('#0b373c44', o.x, ground + 2, 8 + 12 * o.y / ground, 4); }
+  c.save(); c.translate(G.x, ground);
+  if (G.hurt && G.mode === 'play' && !calm) c.globalAlpha = Math.sin(G.hurt * 30) > 0 ? 1 : .45;
+  fox(); c.restore();
+  for (const o of G.items) { c.save(); c.translate(o.x, o.y); c.rotate(o.kind === 'burr' ? o.a : Math.sin(o.a) * .4); fruit(o.kind); c.restore(); }
+  c.textAlign = 'center';
+  for (const b of G.bits) {
+    c.globalAlpha = clamp(b.life * 2.5, 0, 1);
+    if (b.text) { c.font = '26px Chango, system-ui, sans-serif'; c.lineWidth = 6; c.lineJoin = 'round'; c.strokeStyle = '#0d3b41'; c.strokeText(b.text, b.x, b.y); c.fillStyle = '#fff6df'; c.fillText(b.text, b.x, b.y); }
+    else oval(b.color, b.x, b.y, 4);
+  }
+  c.globalAlpha = 1;
+  if (G.mode === 'play' && G.streak >= SET.streakStep) {
+    c.font = '22px Chango, system-ui, sans-serif'; c.fillStyle = '#fff6df'; c.fillText(`${G.streak} in a row`, 0, H - 22);
+  }
+}
+
+// ---- The loop: update the rules, then draw the picture ----
+let last = 0;
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, .04); last = now;
+  if (G.mode === 'play') update(dt);
+  if (G.mode !== 'pause') { for (const b of G.bits) { b.x += b.vx * dt; b.y += b.vy * dt; if (!b.text) b.vy += 700 * dt; b.life -= dt; } G.bits = G.bits.filter(b => b.life > 0); }
+  draw(); requestAnimationFrame(frame);
+}
+function start(data) {
+  if (data?.G) { G = {...fresh(), ...data.G}; if (G.mode === 'play') G.mode = 'pause'; }
+  resize(); addEventListener('resize', resize); hud();
+  if (G.mode === 'pause') show('Paused', 'The apples will wait for you.', 'Keep playing');
+  requestAnimationFrame(frame);
+}
+window.claude?.hot?.snapshot?.(() => ({G}));
+if (window.claude?.hot?.ready) window.claude.hot.ready(start); else start(window.claude?.hot?.data ?? {});
+window.orchard = {get state() { return G; }, SET};   // lets you peek at the game from the browser console
+}
+</script>
+</body>
+</html>
